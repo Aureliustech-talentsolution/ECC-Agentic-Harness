@@ -6,60 +6,22 @@ const path = require('path');
 const { spawn } = require('child_process');
 
 const { buildControlPaneAction } = require('./actions');
+const { captureActionOutput } = require('./action-output');
 const { buildControlPaneSnapshot, resolveControlPaneConfig } = require('./state');
 const { renderControlPaneHtml } = require('./ui');
 const { renderProximityVizHtml } = require('./proximity-viz');
-const { claimWorkItem, moveWorkItem } = require('./work-item-mutations');
+const { renderControlPlaneViewHtml } = require('./control-plane-view-ui');
+const { createControlPlaneViewSource } = require('./control-plane-view');
+const { runWorkItemMutation } = require('./work-item-runner');
 
-// Run a single write against the local work-item store, then close it. Kept
-// thin so the loopback-only server can mutate the JIT board without holding a
-// long-lived handle.
-async function withStateStore(stateDbPath, fn) {
-  const { createStateStore } = require('../state-store');
-  const store = await createStateStore({ dbPath: stateDbPath });
-  try {
-    return await fn(store);
-  } finally {
-    store.close();
-  }
-}
-
-const LOOPBACK_HOSTNAMES = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
-
-// Extract the hostname portion of an HTTP Host header value, stripping any
-// port. Returns null when the header is missing or malformed. Used to gate
-// requests against a local-only allowlist so DNS-rebinding cannot pivot a
-// browser tab into the loopback control-pane API.
-function parseHostHeader(value) {
-  if (!value || typeof value !== 'string') return null;
-  const trimmed = value.trim();
-  if (!trimmed) return null;
-  const match = trimmed.match(/^(\[[^\]]+\]|[^:]+)(?::\d+)?$/);
-  if (!match) return null;
-  return match[1].toLowerCase();
-}
-
-function buildAllowedHostnames(configuredHost) {
-  const set = new Set(LOOPBACK_HOSTNAMES);
-  if (configuredHost) set.add(String(configuredHost).toLowerCase());
-  return set;
-}
-
-function isAllowedHostHeader(hostHeader, allowedHostnames) {
-  const hostname = parseHostHeader(hostHeader);
-  if (!hostname) return false;
-  return allowedHostnames.has(hostname);
-}
-
-function isAllowedOrigin(originHeader, allowedHostnames) {
-  if (!originHeader || typeof originHeader !== 'string') return true;
-  try {
-    const url = new URL(originHeader);
-    return allowedHostnames.has(url.hostname.toLowerCase());
-  } catch {
-    return false;
-  }
-}
+// Host/Origin gating lives in scripts/lib/loopback-guard.js so every ECC
+// loopback server shares one hardened implementation; re-exported below to
+// keep this module's public API stable.
+const {
+  buildAllowedHostnames,
+  isAllowedHostHeader,
+  isAllowedOrigin
+} = require('../loopback-guard');
 
 function usage() {
   return [
@@ -137,12 +99,6 @@ async function readRequestJson(req) {
   return JSON.parse(raw);
 }
 
-function boundedOutput(value, limit = 20000) {
-  const text = String(value || '');
-  if (text.length <= limit) return text;
-  return `${text.slice(0, limit)}\n[truncated ${text.length - limit} chars]`;
-}
-
 function runAction(action, options = {}) {
   const timeoutMs = options.timeoutMs || 120000;
   return new Promise(resolve => {
@@ -152,8 +108,8 @@ function runAction(action, options = {}) {
       env: process.env,
       stdio: ['ignore', 'pipe', 'pipe']
     });
-    let stdout = '';
-    let stderr = '';
+    const readStdout = captureActionOutput(child.stdout);
+    const readStderr = captureActionOutput(child.stderr);
     let settled = false;
     const timeout = setTimeout(() => {
       if (!settled) {
@@ -161,12 +117,6 @@ function runAction(action, options = {}) {
       }
     }, timeoutMs);
 
-    child.stdout.on('data', chunk => {
-      stdout += chunk.toString('utf8');
-    });
-    child.stderr.on('data', chunk => {
-      stderr += chunk.toString('utf8');
-    });
     child.on('error', error => {
       settled = true;
       clearTimeout(timeout);
@@ -177,8 +127,8 @@ function runAction(action, options = {}) {
         finishedAt: new Date().toISOString(),
         code: null,
         error: error.message,
-        stdout: boundedOutput(stdout),
-        stderr: boundedOutput(stderr)
+        stdout: readStdout(),
+        stderr: readStderr()
       });
     });
     child.on('close', (code, signal) => {
@@ -191,8 +141,8 @@ function runAction(action, options = {}) {
         finishedAt: new Date().toISOString(),
         code,
         signal,
-        stdout: boundedOutput(stdout),
-        stderr: boundedOutput(stderr)
+        stdout: readStdout(),
+        stderr: readStderr()
       });
     });
   });
@@ -212,6 +162,24 @@ function createControlPaneServer(options = {}) {
   });
   const baseQuery = options.query || '';
   const allowedHostnames = buildAllowedHostnames(host);
+
+  // Live control-plane view: sessions + proximity scan + coordination
+  // inventory, joined as tasks/lanes/events with a 2D projection. The view
+  // source owns the rolling projection window so z-scores span ticks.
+  const viewSource = createControlPlaneViewSource({
+    projection: options.projection || {},
+    viewOptions: options.viewOptions || {},
+    buildSnapshot: () =>
+      buildControlPaneSnapshot({
+        repoRoot,
+        dbPath: resolvedConfig.dbPath,
+        stateDbPath: resolvedConfig.stateDbPath,
+        config: resolvedConfig,
+        allowActions,
+        includeProximity: true,
+        proximityOptions: options.proximityOptions
+      })
+  });
 
   const server = http.createServer(async (req, res) => {
     try {
@@ -285,6 +253,29 @@ function createControlPaneServer(options = {}) {
         return;
       }
 
+      // Control-plane live view: 2D projection + advisory events + inventory.
+      if (req.method === 'GET' && requestUrl.pathname === '/control-plane') {
+        sendText(res, 200, renderControlPlaneViewHtml(), 'text/html; charset=utf-8');
+        return;
+      }
+
+      if (req.method === 'GET' && requestUrl.pathname === '/api/control-plane') {
+        sendJson(res, 200, await viewSource.build());
+        return;
+      }
+
+      if (req.method === 'GET' && requestUrl.pathname === '/api/control-plane/events') {
+        const view = await viewSource.build();
+        sendJson(res, 200, {
+          schemaVersion: view.schemaVersion,
+          generatedAt: view.generatedAt,
+          thresholds: view.thresholds,
+          events: view.events,
+          counts: { events: view.counts.events, advisories: view.counts.advisories, resolutions: view.counts.resolutions }
+        });
+        return;
+      }
+
       const actionMatch = requestUrl.pathname.match(/^\/api\/actions\/([^/]+)$/);
       if (req.method === 'POST' && actionMatch) {
         if (!allowActions) {
@@ -334,19 +325,29 @@ function createControlPaneServer(options = {}) {
         const id = decodeURIComponent((claimMatch || moveMatch)[1]);
         const body = await readRequestJson(req);
         try {
-          const result = await withStateStore(resolvedConfig.stateDbPath, store =>
+          const result = await runWorkItemMutation(resolvedConfig.stateDbPath,
+            claimMatch ? 'claim' : 'move',
             claimMatch
-              ? claimWorkItem(store, {
+              ? {
                   id,
                   owner: body.owner,
                   assigneeKind: body.as || body.assigneeKind,
                   sessionId: body.sessionId
-                })
-              : moveWorkItem(store, { id, lane: body.lane })
+                }
+              : { id, lane: body.lane }
           );
-          sendJson(res, 200, { ok: true, ...result });
+          if (result.moved === false && result.reason === 'verification-failed') {
+            sendJson(res, 409, { ...result, ok: false, error: 'Verification failed; the work item is blocked. Run verify after repair.' });
+          } else {
+            sendJson(res, 200, { ok: true, ...result });
+          }
         } catch (mutationError) {
-          sendJson(res, 400, { ok: false, error: mutationError.message });
+          if (mutationError.code === 'STATE_STORE_BUSY') {
+            res.setHeader('Retry-After', '1');
+            sendJson(res, 503, { ok: false, code: mutationError.code, error: mutationError.message });
+          } else {
+            sendJson(res, 400, { ok: false, error: mutationError.message });
+          }
         }
         return;
       }
